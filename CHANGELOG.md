@@ -4,6 +4,11 @@ Notable changes to this library, newest first. Versions are git tags; this file 
 for whoever bumps the dependency — what changed, and what it means for code that already
 uses it.
 
+## v1.0.8
+
+**Requires Go 1.27.5** (was 1.27.4), so a consumer on an older toolchain will not build this version. No source
+change: `github.com/gmb-lib/go-asice` v1.6.6 (itself only the Go line), with the remaining dependency graph refreshed.
+
 ## v1.0.7
 
 **Requires Go 1.27.4** (was 1.27.3), so a consumer on an older toolchain will not build this version. No source change: every exported symbol, signature and behaviour is as in v1.0.6.
