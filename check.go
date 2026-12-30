@@ -1,6 +1,8 @@
 package docgate
 
 import (
+	"archive/zip"
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -21,11 +23,17 @@ var asiceExts = map[string]bool{".asice": true, ".edoc": true, ".sce": true}
 // and the size caps apply. Beyond that:
 //
 //   - ModeVerify: the extension must be .pdf / .asice / .edoc / .sce; the
-//     bytes must parse as that type (an extension contradicting the bytes is
-//     malformed, not re-routed) and must carry at least one signature.
-//   - ModeSigning: any format is admitted. Content that claims (by extension)
-//     or appears (by bytes) to be PDF or ASiC-E must parse as such; a plain
-//     ZIP that is not a container passes opaque, as does everything else.
+//     bytes must be of that type (an extension contradicting the bytes is
+//     malformed, not re-routed) and must carry at least one signature. A
+//     container must parse. A PDF is signed when a signature field of it holds
+//     a signature, or when the bytes of a signature dictionary are found in
+//     it; one that has neither and does not parse is malformed.
+//   - ModeSigning: any format is admitted. A PDF is admitted whether or not it
+//     parses. A container must parse; a plain ZIP that is not a container
+//     passes opaque, as does everything else.
+//
+// In both modes a container that unpacks to more in all than the container
+// limits' MaxTotalBytes, every entry counted, is ErrTooLarge.
 func Check(mode Mode, filename string, data []byte, opts ...Option) (Result, error) {
 	o := resolveOptions(opts)
 
@@ -77,8 +85,8 @@ func checkVerify(filename string, data []byte, o *options) (Result, error) {
 	}
 }
 
-// checkSigning admits any format, structurally checking only content that
-// claims or appears to be PDF or ASiC-E.
+// checkSigning admits any format. A container is checked, a PDF is only looked
+// at for a signature, and an extension that claims either must be honest.
 func checkSigning(filename string, data []byte, o *options) (Result, error) {
 	e := ext(filename)
 
@@ -86,8 +94,10 @@ func checkSigning(filename string, data []byte, o *options) (Result, error) {
 	if e == ".pdf" && !isPDF(data) {
 		return Result{}, fmt.Errorf("%w: %q does not contain PDF content", ErrMalformed, filename)
 	}
-	if asiceExts[e] && asice.Sniff(data, o.containerLimits...) != nil {
-		return Result{}, fmt.Errorf("%w: %q is not a well-formed container", ErrMalformed, filename)
+	if asiceExts[e] {
+		if err := asice.Sniff(data, o.containerLimits...); err != nil {
+			return Result{}, fmt.Errorf("%q: %w", filename, wrapContainerErr(err))
+		}
 	}
 
 	switch {
@@ -105,7 +115,10 @@ func checkSigning(filename string, data []byte, o *options) (Result, error) {
 			return checkContainer(data, o)
 		}
 		// A plain ZIP is a legitimate opaque upload — nothing downstream
-		// unzips it (the shape probe above is itself bounded).
+		// unzips it (the shape probe above is itself bounded). That includes
+		// one with more entries than the container limit: it is not looked
+		// into, and neither its entry count nor what it unpacks to is held
+		// against it.
 		return Result{Kind: KindZip}, nil
 
 	default:
@@ -123,7 +136,35 @@ func checkContainer(data []byte, o *options) (Result, error) {
 	if err != nil {
 		return Result{}, wrapContainerErr(err)
 	}
+	// Inspect has unpacked every entry and refused any whose size is not the
+	// one the archive's directory states, so the directory can be counted.
+	archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return Result{}, wrapContainerErr(err)
+	}
+	if err := checkUnpackedSize(archive.File, o.containerLimits); err != nil {
+		return Result{}, err
+	}
 	return Result{Kind: KindASiCE, HasSignatures: len(signatures) > 0}, nil
+}
+
+// checkUnpackedSize refuses an archive whose entries, whatever they are, unpack
+// to more in all than the container limits' total. The container library holds
+// that total only against what it keeps in memory.
+func checkUnpackedSize(entries []*zip.File, opts []asice.Option) error {
+	limits := asice.DefaultLimits
+	for _, set := range opts {
+		set(&limits)
+	}
+	// Counted down from the limit: a running sum could overflow.
+	left := uint64(limits.MaxTotalBytes)
+	for _, f := range entries {
+		if f.UncompressedSize64 > left {
+			return fmt.Errorf("%w: the container unpacks to more than %d bytes in all", ErrTooLarge, limits.MaxTotalBytes)
+		}
+		left -= f.UncompressedSize64
+	}
+	return nil
 }
 
 // wrapContainerErr maps container-library errors onto the gate's sentinels,

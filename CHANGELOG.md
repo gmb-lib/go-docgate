@@ -11,7 +11,32 @@ uses it.
 - `github.com/gmb-lib/go-asice` → v1.7.0. No change to the exported symbols; what `Check` answers for a container
   changes with it. A container that two programs could read differently, or in which one name stands twice, is refused
   (`ErrMalformed`). Signature files are what the European validator takes for them, so a real container that was called
-  unsigned (`ErrNoSignature`) may now pass. Reading a small file made to cost much no longer does.
+  unsigned (`ErrNoSignature`) may now pass. A signature file no longer costs more to read than its size asks for, and
+  more than 1000 signatures in one container are refused; many large signature files of tiny elements still take
+  seconds.
+- A container that unpacks to more in all than the container limits' `MaxTotalBytes` (128 MiB unless set), every entry
+  counted, is refused (`ErrTooLarge`), in both modes. Before, a few hundred KB that unpacked to any size passed. If your
+  containers are meant to hold more, raise it with `WithContainerLimits`: the same value caps what is read into memory,
+  and the container library unpacks at most 1 GiB whatever is set. A plain ZIP, which signing mode does not look into,
+  has no such limit.
+
+### Changed
+
+- In signing mode, a `.asice`, `.edoc` or `.sce` file with more entries than the limit is `ErrTooLarge`, no longer
+  `ErrMalformed`. If you answer the two differently, this file now takes the too-large answer.
+
+### Fixed
+
+- A PDF with an empty signature field, such as a blank form with a place to sign, was reported as signed. It no longer
+  is: verify mode answers `ErrNoSignature`, and signing mode admits it with `HasSignatures` false. A file counts as
+  signed when a signature field holds a signature, or the bytes of a signature dictionary are in it.
+- A signature dictionary whose `/Type` and `/Sig` stand a line break or several blanks apart is now found by the byte
+  scan, so such a signed PDF that does not parse is no longer refused.
+- A PDF holding `/Type /SigRef`, `/Type /SigFieldLock` or another name that only begins with `Sig`, together with
+  `/ByteRange`, is no longer taken as signed. Verify mode answers `ErrNoSignature` (or `ErrMalformed` if the PDF does not
+  parse), and signing mode reports `HasSignatures` false.
+- The package text and the README say what happens to a PDF that does not parse: signing mode admits it, and verify mode
+  admits it when the bytes of a signature dictionary are found in it. They no longer say that a PDF must parse.
 
 ## v1.0.8
 
