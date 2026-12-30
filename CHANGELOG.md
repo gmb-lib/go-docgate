@@ -4,6 +4,42 @@ Notable changes to this library, newest first. Versions are git tags; this file 
 for whoever bumps the dependency — what changed, and what it means for code that already
 uses it.
 
+## v1.0.9
+
+### Security
+
+- `github.com/gmb-lib/go-asice` → v1.7.0. No change to the exported symbols; what `Check` answers for a container
+  changes with it. A container that two programs could read differently, or in which one name stands twice, is refused
+  (`ErrMalformed`). Signature files are what the European validator takes for them, so a real container that was called
+  unsigned (`ErrNoSignature`) may now pass. A signature file no longer costs more to read than its size asks for, and
+  more than 1000 signatures in one container are refused; many large signature files of tiny elements still take
+  seconds.
+- A container that unpacks to more in all than the container limits' `MaxTotalBytes` (128 MiB unless set), every entry
+  counted, is refused (`ErrTooLarge`), in both modes. Before, a few hundred KB that unpacked to any size passed. If your
+  containers are meant to hold more, raise it with `WithContainerLimits`: the same value caps what is read into memory,
+  and the container library unpacks at most 1 GiB whatever is set. A plain ZIP, which signing mode does not look into,
+  has no such limit.
+- A PDF is no longer parsed, and `github.com/pdfcpu/pdfcpu` is no longer a dependency. Before, a PDF of 200 KB with a
+  packed part made the check allocate hundreds of MB.
+
+### Changed
+
+- **A PDF is taken as signed when it holds a signature's byte range**, `/ByteRange` followed by an array of two
+  or more pairs of integers, and on nothing else: not on a form's flags or fields, and not on `/Type /Sig`. The numbers are not held
+  against the file's length.
+- **A PDF without a signature is `ErrNoSignature` in verify mode, also when it is damaged or not a sound PDF at all;**
+  it was `ErrMalformed`. A file that is signed passes whether or not it is sound: the validator says that. If you told
+  callers "malformed" for such a file, they are now told it is unsigned.
+- In signing mode, a `.asice`, `.edoc` or `.sce` file with more entries than the limit is `ErrTooLarge`, no longer
+  `ErrMalformed`. If you answer the two differently, this file now takes the too-large answer.
+
+### Fixed
+
+- A PDF with an empty signature field, such as a blank form with a place to sign, was reported as signed. It no longer
+  is: verify mode answers `ErrNoSignature`, and signing mode admits it with `HasSignatures` false. The same holds for a
+  field's lock (`/Type /SigFieldLock`) and for a placeholder that holds no numbers yet.
+- The package text and the README say that a PDF is not parsed. They no longer say that a PDF must parse.
+
 ## v1.0.8
 
 **Requires Go 1.27.5** (was 1.27.4), so a consumer on an older toolchain will not build this version. No source

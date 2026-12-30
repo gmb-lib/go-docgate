@@ -28,7 +28,7 @@ fully-read upload.
 | Admits | only a signed PDF or a signed, well-formed ASiC-E | **any** format |
 | Extensions | allow-list: `.pdf` `.asice` `.edoc` `.sce` — anything else is `ErrUnsupportedType` | no allow-list, but an extension that *claims* a checked type must be honest about it |
 | Signature required | yes (`ErrNoSignature` otherwise) | no — the file may be getting its first signature; presence is still reported |
-| PDF content | must parse; magic at offset 0 (rejects prefixed/polyglot files) | same checks when the bytes are PDF |
+| PDF content | magic at offset 0 (rejects prefixed/polyglot files); **not parsed**: passes when it holds a signature's byte range, and is `ErrNoSignature` when it does not | magic at offset 0 for a name ending `.pdf`; **not parsed**, every PDF passes (the signing service says what it can sign) |
 | ZIP content | must be a strict ASiC-E (mimetype first entry, stored, exact media type) | strict ASiC-E → full container checks; a **plain ZIP passes opaque** (`KindZip`) |
 | Other content | rejected | passes opaque (`KindOther`) |
 
@@ -36,6 +36,25 @@ In **every** mode: filename hygiene (path separators, control characters,
 bidirectional-override spoofing, length, UTF-8 validity → `ErrMalformed`) and
 size caps (per file, plus an optional shared multi-file `Budget` →
 `ErrTooLarge`).
+
+## Container limits
+
+A container (`.asice`, `.edoc`, `.sce`, or in signing mode any file that is one) is held to the limits of
+[`go-asice`](https://github.com/gmb-lib/go-asice), in both modes; passing one is `ErrTooLarge`:
+
+- **What the container unpacks to, in all**: 128 MiB (`MaxTotalBytes`). Every entry counts: documents,
+  signature files, anything else under `META-INF/`, folder entries. The sizes are checked by unpacking: an
+  archive that states other sizes than it holds is `ErrMalformed`. Whatever the limit is set to, at most
+  1 GiB of an archive is unpacked.
+- **Entries**: 512 (`MaxEntries`).
+- What is read into memory (manifest, signature files) is capped per entry (`MaxEntryBytes`, 64 MiB) and in
+  all by the same `MaxTotalBytes`, so **raising it raises the memory one check may take**. Everything else
+  is unpacked only to be measured, not held.
+
+A ZIP that is **not looked into** has none of these limits: signing mode admits a plain ZIP as it is,
+whatever it unpacks to and however many entries it has. The same holds for an archive with more entries
+than the limit whose name is not `.asice` / `.edoc` / `.sce`, even if it is shaped as a container: it
+passes as `KindZip`. A caller that unpacks such a file must limit that itself.
 
 ## Usage
 
@@ -66,20 +85,28 @@ for _, f := range files {
 
 Options: `WithMaxBytes` (per-file cap; default 25 MB — the common per-file
 limit of qualified signing services), `WithBudget`, `WithContainerLimits`
-(decompression caps forwarded to the container inspection). A typical service
+(see [Container limits](#container-limits)). A typical service
 maps these to environment configuration and puts the whole gate behind an
 on/off flag, so a deployment fronted by an already-gated edge can disable it.
 
 ## Detection notes
 
-- **PDF signatures** are detected by two independent structural detectors —
-  the PDF library's document-info flag and a byte scan for a signature
-  dictionary (`/Type /Sig` + `/ByteRange`) — either positive counts. This
-  catches signatures in files the library cannot fully parse (e.g. some
-  externally-produced invisible signatures over incremental updates).
+- **A PDF signature** is found by its byte range: `/ByteRange`, then (after any
+  white space or comments) `[`, two or more pairs of non-negative integers and `]`. A byte
+  range signature covers the file by offsets into it, so its dictionary always
+  stands there as plain bytes (ISO 32000, 12.8.1), for signatures and document
+  timestamps alike, with or without `/Type`. The PDF is not parsed and nothing
+  in it is unpacked: a check reads the bytes once and costs no memory to speak
+  of. The numbers are not held against the file, so a signed file that was cut
+  short or altered still reaches the validator. A field still to be signed, or
+  a placeholder without numbers, does not count. The gate reads bytes, so an
+  unsigned file that holds such an array as text counts too. A name written
+  with `#xx` escapes is not read; signing programs do not write one. A damaged
+  or made-up PDF is not told apart from a sound one: that is the validator's
+  or the signing service's to say.
 - **ASiC-E** shape and signature presence come from
-  [`go-asice`](https://github.com/gmb-lib/go-asice) (`Sniff` + `Inspect`),
-  including its zip-bomb decompression limits.
+  [`go-asice`](https://github.com/gmb-lib/go-asice) (`Sniff` + `Inspect`);
+  see [Container limits](#container-limits).
 - `.edoc` / `.sce` are accepted as national ASiC-E variants.
 
 ## Scope / non-goals
