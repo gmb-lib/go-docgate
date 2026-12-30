@@ -4,6 +4,15 @@ Notable changes to this library, newest first. Versions are git tags; this file 
 for whoever bumps the dependency — what changed, and what it means for code that already
 uses it.
 
+## v1.0.9
+
+### Security
+
+- `github.com/gmb-lib/go-asice` → v1.7.0. No change to the exported symbols; what `Check` answers for a container
+  changes with it. A container that two programs could read differently, or in which one name stands twice, is refused
+  (`ErrMalformed`). Signature files are what the European validator takes for them, so a real container that was called
+  unsigned (`ErrNoSignature`) may now pass. Reading a small file made to cost much no longer does.
+
 ## v1.0.8
 
 **Requires Go 1.27.5** (was 1.27.4), so a consumer on an older toolchain will not build this version. No source
