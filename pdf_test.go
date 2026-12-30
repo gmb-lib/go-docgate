@@ -2,105 +2,164 @@ package docgate
 
 import (
 	"bytes"
+	"compress/zlib"
 	"errors"
 	"fmt"
+	"runtime"
 	"testing"
 )
 
-// withObject is the minimal unsigned PDF with one more object written after its
-// end: bytes for the scan to see, in a file that still parses.
-func withObject(t *testing.T, body string) []byte {
+// signedByBytes checks in both modes that a file beginning as a PDF with rest
+// behind it is, or is not, taken as signed.
+func signedByBytes(t *testing.T, rest string, want bool) {
 	t.Helper()
-	return append(minimalPDF(t), []byte("9 0 obj\n"+body+"\nendobj\n%%EOF\n")...)
+	data := []byte("%PDF-1.7\n" + rest)
+	res, err := Check(ModeVerify, "a.pdf", data)
+	if want && (err != nil || !res.HasSignatures) {
+		t.Fatalf("%q, verify: want signed, got res=%+v err=%v", rest, res, err)
+	}
+	if !want && (!errors.Is(err, ErrNoSignature) || res != (Result{})) {
+		t.Fatalf("%q, verify: want ErrNoSignature, got res=%+v err=%v", rest, res, err)
+	}
+	res, err = Check(ModeSigning, "a.pdf", data)
+	if err != nil || res.Kind != KindPDF || res.HasSignatures != want {
+		t.Fatalf("%q, signing: want signed=%v, got res=%+v err=%v", rest, want, res, err)
+	}
 }
 
-// A longer name that begins with Sig is another name, not a signature.
-func TestPDFScan_LongerNameIsNotASignature(t *testing.T) {
-	for _, body := range []string{
-		"<< /Type /SigRef /ByteRange [0 1 2 3] >>",
-		"<< /Type/SigRef /ByteRange [0 1 2 3] >>",
-		"<< /Type /SigFieldLock /ByteRange [0 1 2 3] >>",
-		"<< /Type/SigFieldLock/ByteRange [0 1 2 3] >>",
-		"<< /Type /Signature /ByteRange [0 1 2 3] >>",
-		"<< /Type /Sig#52ef /ByteRange [0 1 2 3] >>",
-		"<< /Type /Sig_ /ByteRange [0 1 2 3] >>",
+// A /ByteRange with four integers is a signature, however it is laid out and
+// whatever else the dictionary says or leaves out.
+func TestPDFByteRangeIsASignature(t *testing.T) {
+	for _, rest := range []string{
+		"<< /Type /Sig /ByteRange [0 1024 2048 512] >>",
+		"<< /Type /DocTimeStamp /ByteRange [0 1024 2048 512] >>",
+		"<< /ByteRange [0 1024 2048 512] >>",
+		"/ByteRange[0 1 2 3]",
+		"/ByteRange\r\n[\r\n0\t1\f2\x003\r\n]",
+		"/ByteRange  [ 0   840 960 240        ]",
+		"/ByteRange % the range\n [ % first\r 0 1 % second\n 2 3 % last\n ]",
+		"/ByteRange [+0 +1 +2 +3]",
+		// Beyond the file's end: cut short or altered, the validator says so.
+		"/ByteRange [0 999999999 1999999999 99999999999999999999]",
+		"/ByteRange [0 0 0 0]",
+		// More than two ranges are allowed too.
+		"/ByteRange [0 1 2 3 4 5]",
+		"/ByteRange[0 1 2 3 4 5 6 7]",
+		// What stands before does not hide it.
+		"(see /ByteRange %) /ByteRange [0 1 2 3]",
+		"/ByteRange /ByteRange [0 1 2 3]",
+		"% /ByteRange\n/ByteRange [0 1 2 3]",
 	} {
-		data := withObject(t, body)
-		if _, err := Check(ModeVerify, "a.pdf", data); !errors.Is(err, ErrNoSignature) {
-			t.Fatalf("%q: want ErrNoSignature, got %v", body, err)
-		}
-		res, err := Check(ModeSigning, "a.pdf", data)
-		if err != nil || res.HasSignatures {
-			t.Fatalf("%q: res=%+v err=%v", body, res, err)
-		}
+		signedByBytes(t, rest, true)
 	}
 }
 
-// A name ends at white space, at a delimiter or where the file ends.
-func TestPDFScan_SignatureNameEnds(t *testing.T) {
-	ends := []string{"\x00", "\t", "\n", "\f", "\r", " ", "(", ")", "<", ">", "[", "]", "{", "}", "/", "%"}
-	for _, prefix := range []string{"/Type /Sig", "/Type/Sig"} {
-		for _, end := range ends {
-			data := []byte("%PDF-1.7\n/ByteRange [0 1 2 3] " + prefix + end)
-			if !scanForSigDict(data) {
-				t.Fatalf("%q followed by %q not found", prefix, end)
-			}
-		}
-		if !scanForSigDict([]byte("%PDF-1.7 /ByteRange " + prefix)) {
-			t.Fatalf("%q at the end of the file not found", prefix)
-		}
-		// A longer name in front of the signature does not hide it.
-		if !scanForSigDict([]byte("%PDF-1.7 /ByteRange /Type /SigRef " + prefix + "Ref " + prefix + ">>")) {
-			t.Fatalf("%q after longer names not found", prefix)
-		}
-		if scanForSigDict([]byte("%PDF-1.7 " + prefix + " >>")) {
-			t.Fatalf("%q without /ByteRange counted", prefix)
-		}
+func TestPDFWithoutPairsOfIntegersIsNotSigned(t *testing.T) {
+	for _, rest := range []string{
+		"broken",
+		"<< /Type /Sig >>",
+		"<< /Type /Sig /ByteRange >>",
+		"/ByteRange",
+		"/ByteRange [",
+		"/ByteRange [0 1 2 3",
+		"/ByteRange []",
+		"/ByteRange [0 1 2]",
+		"/ByteRange [0 1 2 3 4]",
+		"/ByteRange [0 1 2 3 4 5",
+		"/ByteRange [0 1 2 3 4 x]",
+		"/ByteRange [0 1]",
+		"/ByteRange [0 /********** /********** /**********]",
+		"/ByteRange [0 ********** ********** **********]",
+		"/ByteRange [0 -1 2 3]",
+		"/ByteRange [0 1.5 2 3]",
+		"/ByteRange [0 1 2 3x]",
+		"/ByteRange [0 1 2+3]",
+		"/ByteRange [0 1 2 R]",
+		"/ByteRange 7 0 R",
+		"/ByteRange (0 1 2 3)",
+		"/ByteRangeX [0 1 2 3]",
+		"/ByteRange0 [0 1 2 3]",
+		"/ByteRang [0 1 2 3]",
+		"/ByteRange % [0 1 2 3]",
+		"/Type /Sig /Contents <00> (/ByteRange)",
+	} {
+		signedByBytes(t, rest, false)
 	}
 }
 
-// The scan reads a file of the default size cap once, however many near misses
-// it holds.
-func BenchmarkScanForSigDict(b *testing.B) {
-	for _, miss := range []string{"/Type /SigRef ", "/Type", "/Type \r\n ", "/Type/SigX", "/Typ", " "} {
-		data := bytes.Repeat([]byte(miss), int(DefaultMaxBytes)/len(miss))
-		data = append(data, "/ByteRange"...)
-		b.Run(fmt.Sprintf("%q", miss), func(b *testing.B) {
-			b.SetBytes(int64(len(data)))
+// A file of the default size cap is read once, however many near misses it
+// holds.
+func BenchmarkHasByteRange(b *testing.B) {
+	fill := func(head, miss string) []byte {
+		return append([]byte(head), bytes.Repeat([]byte(miss), int(DefaultMaxBytes)/len(miss))...)
+	}
+	for _, c := range []struct {
+		name string
+		data []byte
+	}{
+		{"bare keys", fill("", "/ByteRange")},
+		{"three integers", fill("", "/ByteRange [0 1 2]")},
+		{"keys in comments", fill("", "/ByteRange %")},
+		{"comment lines", fill("", "/ByteRange %\n%")},
+		{"almost the key", fill("", "/ByteRang")},
+		{"slashes", fill("", "/")},
+		{"one long gap", fill("/ByteRange", " ")},
+		{"one long comment of lines", fill("/ByteRange", "%\n")},
+		{"one long integer", fill("/ByteRange [", "1")},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.SetBytes(int64(len(c.data)))
 			for b.Loop() {
-				if scanForSigDict(data) {
+				if hasByteRange(c.data) {
 					b.Fatal("found")
 				}
 			}
 		})
 	}
-	// One run of white space as long as the file.
-	data := append([]byte("/ByteRange /Type"), bytes.Repeat([]byte(" "), int(DefaultMaxBytes))...)
-	b.Run("one long gap", func(b *testing.B) {
-		b.SetBytes(int64(len(data)))
-		for b.Loop() {
-			if scanForSigDict(data) {
-				b.Fatal("found")
-			}
-		}
-	})
 }
 
-// What each mode says of a PDF that does not parse.
-func TestPDFThatDoesNotParse(t *testing.T) {
-	marked := []byte("%PDF-1.7 broken << /Type /Sig /ByteRange [0 1 2 3] >>")
-	bare := []byte("%PDF-1.7 broken")
+// bombPDF is a PDF whose cross-reference stream is a few hundred KB that
+// unpacks to mib MiB.
+func bombPDF(t *testing.T, mib int) []byte {
+	t.Helper()
+	var packed bytes.Buffer
+	zw, err := zlib.NewWriterLevel(&packed, zlib.BestCompression)
+	if err != nil {
+		t.Fatalf("zlib: %v", err)
+	}
+	piece := make([]byte, 1<<20)
+	for range mib {
+		if _, err := zw.Write(piece); err != nil {
+			t.Fatalf("pack: %v", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("pack: %v", err)
+	}
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" +
+		"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n")
+	at := b.Len()
+	fmt.Fprintf(&b, "3 0 obj\n<< /Type /XRef /Size %d /W [1 2 1] /Root 1 0 R /Filter /FlateDecode /Length %d >>\nstream\n",
+		mib<<20/4, packed.Len())
+	b.Write(packed.Bytes())
+	fmt.Fprintf(&b, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", at)
+	return b.Bytes()
+}
 
-	res, err := Check(ModeVerify, "a.pdf", marked)
-	if err != nil || !res.HasSignatures {
-		t.Fatalf("verify, with the mark of a signature: res=%+v err=%v", res, err)
-	}
-	if _, err := Check(ModeVerify, "a.pdf", bare); !errors.Is(err, ErrMalformed) {
-		t.Fatalf("verify, without it: want ErrMalformed, got %v", err)
-	}
-	for _, data := range [][]byte{marked, bare} {
-		if _, err := Check(ModeSigning, "a.pdf", data); err != nil {
-			t.Fatalf("signing: %v", err)
+// Nothing in a PDF is unpacked, so a check costs no memory to speak of.
+func TestPDFPackedStreamIsNotUnpacked(t *testing.T) {
+	data := bombPDF(t, 64)
+	for _, m := range bothModes {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		res, err := Check(m.mode, "a.pdf", data)
+		runtime.ReadMemStats(&after)
+		if res.HasSignatures || (m.mode == ModeVerify) != errors.Is(err, ErrNoSignature) {
+			t.Fatalf("%s: res=%+v err=%v", m.name, res, err)
+		}
+		if used := after.TotalAlloc - before.TotalAlloc; used > 64<<10 {
+			t.Fatalf("%s: a file of %d KB allocated %d bytes", m.name, len(data)>>10, used)
 		}
 	}
 }

@@ -62,12 +62,17 @@ func TestPDFEmptySignatureFieldIsNotSigned(t *testing.T) {
 	}
 }
 
-// The signature dictionaries here leave out the optional /Type, so the byte
-// scan cannot see them: it is the field that says the file is signed.
+// The signature dictionaries here leave out the optional /Type: the byte range
+// alone says the file is signed, wherever in the form the field's parts stand.
 func TestPDFSignedFieldIsSigned(t *testing.T) {
 	const value = "<< /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached /ByteRange [0 1024 2048 512] /Contents <3082000a0500> >>"
+	const widget = "<< /Type /Annot /Subtype /Widget /Rect [0 0 0 0] /Parent 4 0 R /P 3 0 R"
 	for _, flags := range []string{"", " /SigFlags 3"} {
 		for name, data := range map[string][]byte{
+			"/FT on the parent, /V on the child": onePagePDF("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R]"+flags+" >> >>",
+				" /Annots [5 0 R]", "<< /FT /Sig /T (s) /Kids [5 0 R] >>", widget+" /V 6 0 R >>", value),
+			"/FT and /V on the parent": onePagePDF("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R]"+flags+" >> >>",
+				" /Annots [5 0 R]", "<< /FT /Sig /T (s) /V 6 0 R /Kids [5 0 R] >>", widget+" >>", value),
 			"one signed": onePagePDF("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R]"+flags+" >> >>",
 				" /Annots [4 0 R]", sigField("s", " /V 5 0 R"), value),
 			"empty then signed": onePagePDF("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R]"+flags+" >> >>",
@@ -75,35 +80,12 @@ func TestPDFSignedFieldIsSigned(t *testing.T) {
 			"signed then empty": onePagePDF("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R]"+flags+" >> >>",
 				" /Annots [4 0 R 5 0 R]", sigField("a", " /V 6 0 R"), sigField("b", ""), value),
 		} {
-			if scanForSigDict(data) {
-				t.Fatalf("%s: the scan sees it, the test proves nothing", name)
-			}
 			for _, m := range bothModes {
 				res, err := Check(m.mode, "a.pdf", data)
 				if err != nil || !res.HasSignatures {
 					t.Fatalf("%s%s, %s: res=%+v err=%v", name, flags, m.name, res, err)
 				}
 			}
-		}
-	}
-}
-
-// The two names of a signature dictionary's type may stand any run of white
-// space apart, also in a file the PDF library cannot read.
-func TestPDFScan_WhiteSpaceBetweenTypeAndSig(t *testing.T) {
-	for _, gap := range []string{"", " ", "  ", "\n", "\r\n", "\t", "\f", "\x00", " \r\n\t "} {
-		data := []byte("%PDF-1.7 broken << /Type" + gap + "/Sig /ByteRange [0 1 2 3] >>")
-		res, err := Check(ModeVerify, "a.pdf", data)
-		if err != nil || !res.HasSignatures {
-			t.Fatalf("gap %q: res=%+v err=%v", gap, res, err)
-		}
-		if scanForSigDict([]byte("%PDF-1.7 /ByteRange /Type" + gap + "/SigRef >>")) {
-			t.Fatalf("gap %q: /SigRef counted", gap)
-		}
-	}
-	for _, other := range []string{"/TypeX /Sig", "/Type x /Sig", "/Type /X /Sig", "/Type (/Sig)", "/Type", "/Type  ", "/Sig /Type"} {
-		if scanForSigDict([]byte("%PDF-1.7 /ByteRange " + other)) {
-			t.Fatalf("%q counted", other)
 		}
 	}
 }

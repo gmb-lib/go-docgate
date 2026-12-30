@@ -20,10 +20,11 @@
 //     extension that claims PDF or ASiC-E must be honest about it, and size
 //     caps always apply.
 //
-// A PDF need not parse. ModeSigning admits any file that begins as a PDF, and
-// leaves it to the signing service to say whether it can be signed. ModeVerify
-// admits one that does not parse when the bytes of a signature dictionary are
-// found in it.
+// A PDF is not parsed and nothing in it is unpacked. It is taken as signed when
+// it holds a signature's byte range, /ByteRange followed by pairs of integers.
+// ModeSigning admits any file that begins as a PDF, and leaves it to the
+// signing service to say whether it can be signed. ModeVerify admits one that
+// is signed; whether it is a sound PDF is for the validator to say.
 //
 // A container may unpack to no more in all, every entry counted, than the
 // container limits' MaxTotalBytes (128 MiB unless set). A ZIP that is not looked into as
@@ -71,18 +72,17 @@ const (
 
 // Rejection reasons. Wrap-aware: use errors.Is against these sentinels; the
 // wrapped detail (including any underlying parser error) is preserved so the
-// caller can log the cause — a swallowed detector error would be
-// indistinguishable from a clean "unsigned" verdict.
+// caller can log the cause.
 var (
 	// ErrUnsupportedType: (verify mode) the file is not one of the supported
 	// signed-document types, by extension.
 	ErrUnsupportedType = errors.New("docgate: not a supported signed-document type")
 	// ErrMalformed: the content does not parse as what it claims or appears
-	// to be (broken PDF, broken or non-conformant container, an unsafe
-	// filename, or an extension that contradicts the bytes).
+	// to be (broken or non-conformant container, an unsafe filename, or an
+	// extension that contradicts the bytes).
 	ErrMalformed = errors.New("docgate: malformed document")
-	// ErrNoSignature: (verify mode) the document is well-formed but carries no
-	// signature — there is nothing to validate or preserve.
+	// ErrNoSignature: (verify mode) the document carries no signature — there
+	// is nothing to validate or preserve.
 	ErrNoSignature = errors.New("docgate: document carries no signature")
 	// ErrTooLarge: the file exceeds the per-file cap or the shared budget, or
 	// a container exceeds one of the container limits.
@@ -98,10 +98,8 @@ type Result struct {
 	//
 	// KindASiCE: a signature file of the container holds a signature.
 	//
-	// KindPDF: a signature field holds a signature, or the bytes of a
-	// signature dictionary stand somewhere in the file, which a text in an
-	// unsigned file can also do. For a PDF that does not parse (ModeSigning
-	// admits it), false means only that no such bytes were found.
+	// KindPDF: a byte range, /ByteRange followed by pairs of integers, stands
+	// somewhere in the file, which a text in an unsigned file can also do.
 	HasSignatures bool
 }
 

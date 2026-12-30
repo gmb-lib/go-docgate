@@ -25,12 +25,11 @@ var asiceExts = map[string]bool{".asice": true, ".edoc": true, ".sce": true}
 //   - ModeVerify: the extension must be .pdf / .asice / .edoc / .sce; the
 //     bytes must be of that type (an extension contradicting the bytes is
 //     malformed, not re-routed) and must carry at least one signature. A
-//     container must parse. A PDF is signed when a signature field of it holds
-//     a signature, or when the bytes of a signature dictionary are found in
-//     it; one that has neither and does not parse is malformed.
-//   - ModeSigning: any format is admitted. A PDF is admitted whether or not it
-//     parses. A container must parse; a plain ZIP that is not a container
-//     passes opaque, as does everything else.
+//     container must parse. A PDF is not parsed: it is signed when it holds a
+//     signature's byte range.
+//   - ModeSigning: any format is admitted. A PDF is not parsed. A container
+//     must parse; a plain ZIP that is not a container passes opaque, as does
+//     everything else.
 //
 // In both modes a container that unpacks to more in all than the container
 // limits' MaxTotalBytes, every entry counted, is ErrTooLarge.
@@ -61,14 +60,10 @@ func checkVerify(filename string, data []byte, o *options) (Result, error) {
 		if !isPDF(data) {
 			return Result{}, fmt.Errorf("%w: %q does not contain PDF content", ErrMalformed, filename)
 		}
-		has, parseErr := pdfSignatures(data)
-		if has {
-			return Result{Kind: KindPDF, HasSignatures: true}, nil
+		if !hasByteRange(data) {
+			return Result{}, fmt.Errorf("%w: the PDF carries no signature", ErrNoSignature)
 		}
-		if parseErr != nil {
-			return Result{}, fmt.Errorf("%w: PDF does not parse and no signature was found: %w", ErrMalformed, parseErr)
-		}
-		return Result{}, fmt.Errorf("%w: the PDF carries no signature", ErrNoSignature)
+		return Result{Kind: KindPDF, HasSignatures: true}, nil
 
 	case asiceExts[e]:
 		res, err := checkContainer(data, o)
@@ -102,13 +97,9 @@ func checkSigning(filename string, data []byte, o *options) (Result, error) {
 
 	switch {
 	case isPDF(data):
-		// Signing admits any format: a document about to be signed does not
-		// have to be perfectly parseable by our detector — the signing service
-		// is the authority on signability. A parse error only means the
-		// signature probe was inconclusive (best-effort HasSignatures), never
-		// a rejection; the offset-0 magic already excluded non-PDF content.
-		has, _ := pdfSignatures(data)
-		return Result{Kind: KindPDF, HasSignatures: has}, nil
+		// The signing service is the authority on what it can sign; the
+		// offset-0 magic already excluded non-PDF content.
+		return Result{Kind: KindPDF, HasSignatures: hasByteRange(data)}, nil
 
 	case asice.IsZip(data):
 		if asice.Sniff(data, o.containerLimits...) == nil {

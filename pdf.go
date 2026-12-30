@@ -1,20 +1,6 @@
 package docgate
 
-import (
-	"bytes"
-	"context"
-	"strings"
-
-	"github.com/pdfcpu/pdfcpu/pkg/api"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
-)
-
-// pdfConfig keeps the PDF library on its built-in defaults. Without an explicit
-// configuration it creates a config directory under the user's home on first
-// use; in a hardened, rootless, read-only container there is no writable home,
-// so that step fails and every PDF parse errors. The stateless configuration
-// never touches the filesystem. Each parse clones it, so sharing it is safe.
-var pdfConfig = model.NewStatelessConfiguration()
+import "bytes"
 
 // pdfMagic is the PDF header at offset 0. The PDF specification tolerates
 // content before the header, but accepting that would admit polyglot files
@@ -26,77 +12,99 @@ func isPDF(data []byte) bool {
 	return bytes.HasPrefix(data, pdfMagic)
 }
 
-// pdfSignatures reports whether a PDF structurally carries a signature, and
-// surfaces the parser's error instead of swallowing it (a parse failure is
-// otherwise indistinguishable from a clean "unsigned" verdict).
+// byteRangeKey is the entry of a signature dictionary that says which bytes of
+// the file the signature covers.
+var byteRangeKey = []byte("/ByteRange")
+
+// hasByteRange reports whether data holds the byte range of a signature:
+// /ByteRange followed by an array of pairs of non-negative integers, an offset
+// and a length each, two pairs or more.
 //
-// Two independent detectors, either positive counts:
-//   - a signature field that holds a signature, as the PDF library reads it
-//     (a field still to be signed does not count);
-//   - a byte scan for a signature dictionary — a /Type /Sig entry together
-//     with a /ByteRange — which survives files the library cannot fully parse.
+// The PDF is not parsed and nothing in it is unpacked, so the cost is that of
+// reading the bytes once, whatever the file claims to hold. That loses no
+// signature: a byte range signature covers the file except its own /Contents,
+// given as offsets into the file, so the signature dictionary stands there as
+// plain bytes, with direct values, and never inside a packed object stream
+// (ISO 32000, 12.8.1). This covers signatures and document timestamps, with or
+// without the optional /Type, wherever the field that holds them stands.
 //
-// No cryptographic verification happens here; presence only.
-func pdfSignatures(data []byte) (has bool, parseErr error) {
-	signed, err := hasSignedField(data)
-	if signed || scanForSigDict(data) {
-		return true, nil
-	}
-	return false, err
-}
-
-// hasSignedField parses the PDF and reports whether any of its signature fields
-// holds a signature. The form's SigFlags are not asked: a blank form with a
-// place to sign may set them.
-func hasSignedField(data []byte) (bool, error) {
-	conf := pdfConfig.Clone()
-	conf.Cmd = model.LISTINFO
-	conf.ValidationMode = model.ValidationRelaxed
-	// The gate takes no context, so the parse runs to completion.
-	doc, err := api.ReadAndValidate(context.Background(), bytes.NewReader(data), conf)
-	if err != nil {
-		return false, err
-	}
-	for _, revision := range doc.Signatures {
-		for _, signature := range revision {
-			if signature.Signed {
-				return true, nil
-			}
+// The numbers are not held against the file: a signed file that was cut short
+// or altered still counts as signed, for a validator to say what is wrong with
+// it. A placeholder without numbers does not count. A name written with #xx
+// escapes is not read: signing programs do not write one. No cryptographic
+// verification happens here; presence only.
+func hasByteRange(data []byte) bool {
+	at := bytes.Index(data, byteRangeKey)
+	for at >= 0 {
+		data = data[at+len(byteRangeKey):]
+		// An array is read no further than the next key, so that no byte is
+		// read for two keys, however many there are.
+		at = bytes.Index(data, byteRangeKey)
+		segment := data
+		if at >= 0 {
+			segment = data[:at]
 		}
-	}
-	return false, nil
-}
-
-// whiteSpace are the bytes PDF takes as white space.
-const whiteSpace = "\x00\t\n\f\r "
-
-// nameEnds are the bytes that end a PDF name: white space and the delimiters.
-const nameEnds = whiteSpace + "()<>[]{}/%"
-
-// scanForSigDict looks for the byte shape of a PDF signature dictionary.
-func scanForSigDict(data []byte) bool {
-	return hasSigType(data) && bytes.Contains(data, []byte("/ByteRange"))
-}
-
-// hasSigType reports whether data holds /Type followed by the name /Sig, with
-// any run of white space or none between them. The name must end there, so that
-// /SigRef or /SigFieldLock do not count. It passes over data once: no run of
-// white space holds another /Type.
-func hasSigType(data []byte) bool {
-	key, value := []byte("/Type"), []byte("/Sig")
-	for {
-		i := bytes.Index(data, key)
-		if i < 0 {
-			return false
-		}
-		data = data[i+len(key):]
-		at := 0
-		for at < len(data) && strings.IndexByte(whiteSpace, data[at]) >= 0 {
-			at++
-		}
-		if rest, ok := bytes.CutPrefix(data[at:], value); ok &&
-			(len(rest) == 0 || strings.IndexByte(nameEnds, rest[0]) >= 0) {
+		if startsWithRange(segment) {
 			return true
 		}
 	}
+	return false
+}
+
+// startsWithRange reports whether b begins, after any white space and comments,
+// with an array of two or more pairs of non-negative integers. White space, a
+// comment or the array's end must end each of them.
+func startsWithRange(b []byte) bool {
+	b = skipBlank(b)
+	if len(b) == 0 || b[0] != '[' {
+		return false
+	}
+	b = b[1:]
+	for count := 0; ; count++ {
+		b = skipBlank(b)
+		if len(b) > 0 && b[0] == ']' {
+			return count >= 4 && count%2 == 0
+		}
+		if len(b) > 0 && b[0] == '+' {
+			b = b[1:]
+		}
+		digits := 0
+		for digits < len(b) && b[digits] >= '0' && b[digits] <= '9' {
+			digits++
+		}
+		if digits == 0 || digits == len(b) {
+			return false
+		}
+		b = b[digits:]
+		if !isWhiteSpace(b[0]) && b[0] != '%' && b[0] != ']' {
+			return false
+		}
+	}
+}
+
+// skipBlank drops the white space and comments b begins with. A comment runs
+// from % to the end of its line.
+func skipBlank(b []byte) []byte {
+	for len(b) > 0 {
+		switch {
+		case isWhiteSpace(b[0]):
+			b = b[1:]
+		case b[0] == '%':
+			for len(b) > 0 && b[0] != '\r' && b[0] != '\n' {
+				b = b[1:]
+			}
+		default:
+			return b
+		}
+	}
+	return b
+}
+
+// isWhiteSpace reports whether PDF takes c as white space.
+func isWhiteSpace(c byte) bool {
+	switch c {
+	case 0, '\t', '\n', '\f', '\r', ' ':
+		return true
+	}
+	return false
 }

@@ -28,7 +28,7 @@ fully-read upload.
 | Admits | only a signed PDF or a signed, well-formed ASiC-E | **any** format |
 | Extensions | allow-list: `.pdf` `.asice` `.edoc` `.sce` — anything else is `ErrUnsupportedType` | no allow-list, but an extension that *claims* a checked type must be honest about it |
 | Signature required | yes (`ErrNoSignature` otherwise) | no — the file may be getting its first signature; presence is still reported |
-| PDF content | magic at offset 0 (rejects prefixed/polyglot files); one that **does not parse** passes when the bytes of a signature dictionary are found in it, and is `ErrMalformed` when they are not | magic at offset 0 for a name ending `.pdf`; a PDF **passes whether or not it parses** (the signing service says what it can sign) |
+| PDF content | magic at offset 0 (rejects prefixed/polyglot files); **not parsed**: passes when it holds a signature's byte range, and is `ErrNoSignature` when it does not | magic at offset 0 for a name ending `.pdf`; **not parsed**, every PDF passes (the signing service says what it can sign) |
 | ZIP content | must be a strict ASiC-E (mimetype first entry, stored, exact media type) | strict ASiC-E → full container checks; a **plain ZIP passes opaque** (`KindZip`) |
 | Other content | rejected | passes opaque (`KindOther`) |
 
@@ -91,16 +91,19 @@ on/off flag, so a deployment fronted by an already-gated edge can disable it.
 
 ## Detection notes
 
-- **PDF signatures** are detected by two independent structural detectors —
-  a signature field that holds a signature, as the PDF library reads it, and a
-  byte scan for a signature dictionary (`/Type /Sig` + `/ByteRange`) — either
-  positive counts. A field still to be signed does not, whatever the form's
-  `SigFlags` say. In the byte scan the two names may stand any run of white
-  space apart, and the name must be `/Sig` itself, ended by white space or a
-  PDF delimiter: `/SigRef` or `/SigFieldLock` do not count. The scan reads
-  bytes, so an unsigned file that holds them as text counts too. It
-  catches signatures in files the library cannot fully parse (e.g. some
-  externally-produced invisible signatures over incremental updates).
+- **A PDF signature** is found by its byte range: `/ByteRange`, then (after any
+  white space or comments) `[`, two or more pairs of non-negative integers and `]`. A byte
+  range signature covers the file by offsets into it, so its dictionary always
+  stands there as plain bytes (ISO 32000, 12.8.1), for signatures and document
+  timestamps alike, with or without `/Type`. The PDF is not parsed and nothing
+  in it is unpacked: a check reads the bytes once and costs no memory to speak
+  of. The numbers are not held against the file, so a signed file that was cut
+  short or altered still reaches the validator. A field still to be signed, or
+  a placeholder without numbers, does not count. The gate reads bytes, so an
+  unsigned file that holds such an array as text counts too. A name written
+  with `#xx` escapes is not read; signing programs do not write one. A damaged
+  or made-up PDF is not told apart from a sound one: that is the validator's
+  or the signing service's to say.
 - **ASiC-E** shape and signature presence come from
   [`go-asice`](https://github.com/gmb-lib/go-asice) (`Sniff` + `Inspect`);
   see [Container limits](#container-limits).

@@ -377,6 +377,7 @@ func FuzzCheck(f *testing.F) {
 	f.Add("a.pdf", []byte("%PDF-1.4"))
 	f.Add("a.asice", []byte("PK\x03\x04"))
 	f.Add("a.txt", []byte("hello"))
+	f.Add("a.pdf", []byte("%PDF-1.7 /ByteRange % c\n [ 0 +1 2%\r3 ] /ByteRange["))
 	f.Fuzz(func(t *testing.T, name string, data []byte) {
 		lim := WithContainerLimits(asice.Limits{MaxEntryBytes: 1 << 16, MaxTotalBytes: 1 << 18, MaxEntries: 64})
 		_, _ = Check(ModeVerify, name, data, lim)
